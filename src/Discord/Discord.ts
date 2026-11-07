@@ -5,7 +5,10 @@ import path from "path";
 import { CommApiInterface, CommApiListenToolBase, SendMessageArg, CommApiSendTool, SendVoiceArg, SendImageArg } from "../ChatPlantformInterface";
 import { Backoff, MediaCache } from "../Utils";
 
-
+/**Discord 附件支持的图片扩展名
+ * 对齐 discord.js 的 ALLOWED_EXTENSIONS
+ */
+const SUPPORTED_IMG_EXT:readonly string[] = ['.webp', '.png', '.jpg', '.jpeg', '.gif'];
 
 const unwarpRegex = /discord\.(user|guild|channel)\.(.+)/;
 const unwarpId = (text?:string) =>{
