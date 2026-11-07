@@ -1,15 +1,40 @@
-import { Bot, ReplyKeyboardBuilder } from 'node-telegram-bot-api';
+import { Bot, ReplyKeyboardBuilder, TelegramApiError } from 'node-telegram-bot-api';
 import { fromPath } from 'node-telegram-bot-api/node';
 import { ProxyAgent, setGlobalDispatcher } from 'undici';
 import { CommApiInterface, CommApiListenToolBase, SendMessageArg, SendVoiceArg, SendImageArg } from '../ChatPlantformInterface';
-import { Failed, SLogger, Success, UtilFunc } from '@zwa73/utils';
-import { MediaCache } from '../Utils';
+import { Failed, sleep, SLogger, Success, UtilFunc } from '@zwa73/utils';
+import { Backoff, MediaCache } from '../Utils';
 import { TelegramServiceData, TelegramUserId } from './Interface';
 import { TextClipper } from '@sosraciel-lamda/text-processor';
 import path from 'pathe';
 
 /**Telegram sendPhoto 支持的图片扩展名 */
 const SUPPORTED_IMG_EXT:readonly string[] = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+/**轮询失败后的退避参数 */
+const POLL_BACKOFF = {
+    /**初始退避 5秒 */
+    baseDelay   : 5_000,
+    /**最大退避 5分钟 */
+    maxDelay    : 5 * 60_000,
+    /**稳定运行60秒即视为已恢复 */
+    stableWindow: 60_000,
+} as const satisfies ConstructorParameters<typeof Backoff>[0];
+/**getUpdates 冲突错误码 */
+const TELEGRAM_CONFLICT_CODE = 409;
+
+/**描述轮询错误 对409冲突给出可操作提示
+ * @param err - 抛出的错误
+ * @returns 描述文本
+ */
+const describePollError = (err:unknown)=>{
+    if(err instanceof TelegramApiError){
+        if(err.errorCode === TELEGRAM_CONFLICT_CODE)
+            return '409 冲突: 该 bot token 上已有另一个 getUpdates 实例在轮询, '
+                + '请确认没有重复启动实例(含 test-server)或残留进程';
+        return `${err.errorCode}: ${err.description}`;
+    }
+    return String(err);
+};
 
 const unwarpRegex = /telegram\.(user)\.(.+)/;
 const unwarpId = (text?: string) => {
@@ -26,6 +51,12 @@ export class TelegramApi extends CommApiListenToolBase implements CommApiInterfa
     token: string;
     proxyUrl?: string;
     bot: Bot;
+    /**轮询是否应保持运行 */
+    private polling = false;
+    /**轮询失败退避器 */
+    private pollBackoff = new Backoff(POLL_BACKOFF);
+    /**当前轮询循环任务 */
+    private pollTask?:Promise<void>;
 
     constructor(private data: TelegramServiceData) {
         super();
@@ -71,12 +102,63 @@ export class TelegramApi extends CommApiListenToolBase implements CommApiInterfa
             }
         });
 
-        // 启动轮询（内置指数退避重试，免去挂死烦恼）
-        this.bot.startPolling(undefined,{
-            timeout:10,
-        }).catch(err => {
-            SLogger.error(`TelegramApi startPolling 启动失败: `, err);
-        });
+        //启动轮询(带重启, 见 start)
+        void this.start();
+    }
+
+    /**启动轮询
+     * Bot.startPolling 自身不含重启逻辑, 且会把 409 等非瞬时错误视为致命直接抛出,
+     * 一次冲突就会让轮询永久终止(消息从此不再接收), 故此处包一层退避重启
+     * @async
+     */
+    async start(){
+        if(this.polling) return;
+        this.polling = true;
+        this.pollBackoff.reset();
+        this.pollTask = this.pollLoop();
+    }
+
+    /**停止轮询
+     * @async
+     */
+    async stop(){
+        this.polling = false;
+        this.bot.stop();
+        //等待循环完全退出, 避免重新启动时库报 "startPolling is already running"
+        await this.pollTask?.catch(()=>{});
+        this.pollTask = undefined;
+    }
+
+    /**轮询主循环 异常后退避重启
+     * @async
+     */
+    private async pollLoop(){
+        while(this.polling){
+            try{
+                //正常返回说明轮询已被主动停止
+                await this.bot.startPolling(undefined,{ timeout:10 });
+                return;
+            }catch(err){
+                if(!this.polling) return;
+                //避免在退避等待中被停止后仍然记录
+                const { delay, retryCount } = this.pollBackoff.step();
+                SLogger.error(
+                    `TelegramApi 轮询中断 charname:${this.charname} 第${retryCount}次, `
+                    + `${Math.round(delay / 1000)}秒后重启: ${describePollError(err)}`
+                );
+                await this.waitStop(delay);
+            }
+        }
+    }
+
+    /**可被停止打断的等待
+     * @param ms - 等待毫秒数
+     * @async
+     */
+    private async waitStop(ms:number){
+        const endAt = Date.now() + ms;
+        while(this.polling && Date.now() < endAt)
+            await sleep(Math.min(500, Math.max(1, endAt - Date.now())));
     }
 
     getData() {

@@ -50,6 +50,18 @@ views:
 
 ## 📖 计划简报
 
+### Telegram 轮询中断与退避重启
+
+**目标**: 修复 `startPolling` 因 409 冲突永久终止、导致 Telegram 消息不再接收的问题
+
+**要点**:
+- 库把 409 判为**非瞬时错误**直接抛出，`startPolling` 自身无重启逻辑，旧代码只记日志
+- 改为 `start()` 驱动 `pollLoop()`，异常后退避重启（5s→10s→20s…上限 5 分钟）
+- 按 `ServiceInterface` 补齐 `start`/`stop` 生命周期
+- 复用并抽出 Discord 的 `Backoff` 到 `Utils.ts` 作为公用
+
+**详情**: [[telegram-polling-resilience]]
+
 ### CommApi 图像发送接口扩展
 
 **目标**: 为 `CommApiSendTool` 新增 `sendImage`，支持 jxl 等冷门格式经平台侧判断后转 png 发送
@@ -84,4 +96,4 @@ views:
 
 ---
 
-*最后更新: 2026-10-12*
+*最后更新: 2026-11-08*

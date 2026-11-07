@@ -3,14 +3,9 @@ import { Worker } from "worker_threads";
 import { DiscordServiceData, DiscordWorkerServerInterface } from "./Interface";
 import path from "path";
 import { CommApiInterface, CommApiListenToolBase, SendMessageArg, CommApiSendTool, SendVoiceArg, SendImageArg } from "../ChatPlantformInterface";
-import { MediaCache } from "../Utils";
+import { Backoff, MediaCache } from "../Utils";
 
 
-
-/**Discord 附件支持的图片扩展名
- * 对齐 discord.js 的 ALLOWED_EXTENSIONS
- */
-const SUPPORTED_IMG_EXT:readonly string[] = ['.webp', '.png', '.jpg', '.jpeg', '.gif'];
 
 const unwarpRegex = /discord\.(user|guild|channel)\.(.+)/;
 const unwarpId = (text?:string) =>{
@@ -20,72 +15,6 @@ const unwarpId = (text?:string) =>{
     SLogger.warn(`DiscordApi unwarpId 获取了一个不合规的id, 已返回原值\ntext: ${text}`);
     return text;
 };
-
-export class Backoff {
-    /**初始重试 */
-    baseDelay: number;
-    /**单次最大退避 */
-    maxDelay: number;
-    /**稳定运行窗口 */
-    stableWindow: number;
-    /**退避乘数 */
-    factor: number;
-    /**重试计数器 */
-    private retryCount = 0;
-    /**上一次开始时间 */
-    private lastStepTime = Date.now();
-
-    constructor(param?: {
-        /**初始重试 默认 5秒 */
-        baseDelay?: number;
-        /**单次最大退避 默认 15分钟 */
-        maxDelay?: number;
-        /**稳定运行窗口 默认 30分钟 */
-        stableWindow?: number;
-        /**退避乘数 默认 2 */
-        factor?: number;
-    }) {
-        const {
-            baseDelay = 5 * 1000,
-            factor = 2,
-            maxDelay = 15 * 60 * 1000,
-            stableWindow = 30 * 60 * 1000,
-        } = param??{};
-        this.baseDelay      = baseDelay;
-        this.maxDelay       = maxDelay;
-        this.stableWindow   = stableWindow;
-        this.factor         = factor;
-    }
-
-    /**每次触发崩溃重连时调用一次
-     * 自动判断是否属于 30 分钟内的连续重试，并返回应等待的延迟（毫秒）
-     */
-    step() {
-        const now = Date.now();
-        const uptime = now - this.lastStepTime;
-
-        if (uptime >= this.stableWindow) {
-            this.retryCount = 0;
-        }
-        this.lastStepTime = now;
-
-        const delay = Math.min(this.baseDelay * Math.pow(this.factor, this.retryCount), this.maxDelay);
-        this.retryCount++;
-
-        return {
-            delay,
-            retryCount: this.retryCount,
-            uptime,
-        };
-    }
-
-    reset() {
-        this.retryCount = 0;
-        this.lastStepTime = 0;
-    }
-}
-
-
 
 /**Discord接口 */
 export class DiscordApi extends CommApiListenToolBase implements CommApiInterface,DiscordWorkerServerInterface{
