@@ -1,7 +1,8 @@
-import { UtilFT } from '@zwa73/utils';
+import { spawn, spawnSync } from 'node:child_process';
+import { SLogger, UtilFT } from '@zwa73/utils';
 import path from 'pathe';
+import sharp from 'sharp';
 import { FfmpegFlow } from '@zwa73/audio-utils';
-import { ImageWorkerPool } from './Core';
 
 /**指数退避器
  * 用于连接/轮询等「失败后退避重试」场景
@@ -72,6 +73,62 @@ export class Backoff {
         this.lastStepTime = 0;
     }
 }
+
+/**jxl 解码命令行工具名 仅依赖 PATH */
+const DJXL_CMD = 'djxl';
+/**jxl 工具发布地址 用于缺失时提示 */
+const JXL_RELEASE_URL = 'https://github.com/libjxl/libjxl/releases';
+
+/**图像转 PNG 目标格式参数
+ * 仅做无损编码, 不启用调色板量化
+ * 调色板(256色)对图像破坏严重, 视觉上可见色带, 不采用
+ * 注意不可给 effort: sharp 该参数会隐式置 palette 为 true
+ */
+const PNG_OPTIONS = {
+    compressionLevel : 9,
+    palette          : false,
+} as const;
+
+/**图像转 WEBP 目标格式参数 */
+const WEBP_OPTIONS = {
+    smartSubsample: true,
+    quality       : 90,
+    effort        : 6,
+} as const;
+
+/**执行 djxl 子进程
+ * 以参数数组直接 spawn 而不经 shell, 避免文件路径被 shell 解析
+ * 子进程是真正的异步 IO, 不占用事件循环
+ * @param args - djxl 参数列表
+ * @returns 子进程的标准输出
+ * @async
+ */
+const runDjxl = (args:string[])=>new Promise<Buffer>((resolve,reject)=>{
+    const proc = spawn(DJXL_CMD, args, { stdio:['ignore','pipe','pipe'] });
+    const outChunks:Buffer[] = [];
+    let errText = '';
+    proc.stdout.on('data',(chunk:Buffer)=>outChunks.push(chunk));
+    proc.stderr.on('data',(chunk:Buffer)=>errText += chunk.toString());
+    proc.on('error',reject);
+    proc.on('close',(code)=>{
+        if(code === 0) return resolve(Buffer.concat(outChunks));
+        reject(new Error(`djxl 执行失败 code:${code} ${errText}`));
+    });
+});
+
+/**校验 jxl 解码命令可用
+ * 仅依赖 PATH. jxl 解码依赖该命令, 故在初始化时立即校验,
+ * 缺失则直接抛出, 避免拖到首次转换时才暴露
+ * @throws djxl 命令不可用时抛出
+ */
+export const ensureJxlCli = ()=>{
+    const probe = spawnSync(DJXL_CMD, ['--version'], { stdio:'ignore' });
+    if(probe.error == null && probe.status === 0) return;
+
+    SLogger.error(`未检测到 djxl 命令, jxl 解码依赖该命令, `
+        + `请从 ${JXL_RELEASE_URL} 下载后将其所在目录加入 PATH`);
+    throw new Error('djxl 命令不可用');
+};
 
 export class MediaCache{
     static CACHE_PATH = "";
@@ -144,26 +201,32 @@ export class MediaCache{
 
     /** 转换为 PNG
      * 无条件转换, 不做格式判断
-     * 实际转换在 ImageWorkerPool 的常驻worker内完成, 避免全局fetch被patch污染主线程
+     * jxl 因 libvips 未编入 libjxl 改由 djxl 命令行解码, 其余格式由 sharp 直接编码
      */
     static transcode2png = async (input: string) => {
         const {cachePath,hasCache} = await MediaCache.ensureCache('transcode2png','.png',input);
         if (hasCache) return cachePath;
 
-        await ImageWorkerPool.convertToPng(input,cachePath);
+        if(path.extname(input).toLowerCase() === '.jxl')
+            await runDjxl([input,cachePath,'--quiet']);
+        else
+            await sharp(input).png(PNG_OPTIONS).toFile(cachePath);
 
         return cachePath;
     };
 
     /** 转换为 WEBP
      * 无条件转换, 不做格式判断
-     * 实际转换在 ImageWorkerPool 的常驻worker内完成
+     * djxl 不支持 webp 输出, jxl 需先解码为 png 再交 sharp 编码
      */
     static transcode2webp = async (input: string) => {
         const {cachePath,hasCache} = await MediaCache.ensureCache('transcode2webp','.webp',input);
         if (hasCache) return cachePath;
 
-        await ImageWorkerPool.convertToWebp(input,cachePath);
+        const image = path.extname(input).toLowerCase() === '.jxl'
+            ? sharp(await runDjxl([input,'-','--output_format=png','--quiet']))
+            : sharp(input);
+        await image.webp(WEBP_OPTIONS).toFile(cachePath);
 
         return cachePath;
     };

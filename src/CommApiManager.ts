@@ -2,7 +2,7 @@ import { ServiceConfig, ServiceManager, ServiceManagerBaseConfig } from "@zwa73/
 import { TelegramServiceData, TelegramApi } from "./Telegram";
 import { DiscordApi, DiscordServiceData } from "./Discord";
 import { EventSystem, None, ParseableDataStore, SLogger, UtilFunc } from "@zwa73/utils";
-import { MediaCache } from "./Utils";
+import { ensureJxlCli, MediaCache } from "./Utils";
 import { OneBotApi, OneBotServiceData } from "./OneBot";
 import { KOOKApi, KOOKServiceData } from "./KOOK";
 import { AnyCommType, MessageEventData } from "./ChatPlantformInterface";
@@ -98,6 +98,8 @@ class _CommApiManager extends EventSystem<CommApiManagerListenerEventTable>{
 export const CommApiManager = UtilFunc.createInjectable({
     initInject(opt:CommApiManagerOption){
         MediaCache.CACHE_PATH = opt.cacheDir;
+        //jxl 解码依赖 djxl 命令, 缺失时立即失败而非拖到首次转换
+        ensureJxlCli();
         //InjectTool.inject(opt.inject);
         return _CommApiManager.from(opt);
     }

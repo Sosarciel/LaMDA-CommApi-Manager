@@ -67,10 +67,15 @@ views:
 **目标**: 为 `CommApiSendTool` 新增 `sendImage`，支持 jxl 等冷门格式经平台侧判断后转 png 发送
 
 **要点**:
-- 图像走 sharp，jxl 走 `@jsquash/jxl` WASM（libvips 未编入 libjxl）
+- 图像走 sharp，jxl 走 **`djxl` 命令行**（libvips 未编入 libjxl）
+- 已移除 WASM 方案与 `src/Core/` 的转换 worker，转换全部回主线程
 - `MediaCache.transcode2png` 为无条件转换工具，是否转换由各平台自行按扩展名判断
 - 四个平台已实现，OB11 使用 `CQCodeTool.fileImage`
 - 顺带修复了 P0「SelfIdEventTable 检测」的类型错误
+
+> ⚠️ **部署要求**：目标机器必须安装 `djxl` 并加入 PATH，
+> 否则 `CommApiManager` 初始化会直接抛错（刻意快速失败）。
+> 下载：<https://github.com/libjxl/libjxl/releases>
 
 **详情**: [[image-send-extension]]
 

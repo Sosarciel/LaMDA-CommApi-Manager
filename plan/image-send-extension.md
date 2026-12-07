@@ -20,7 +20,7 @@ aliases: [CommApi 图像发送接口扩展]
 |---|---|---|
 | 图像处理库 | **sharp** | 纯粹的图像库，与音频链路解耦 |
 | ffmpeg 的职责 | **仅音频**，不为图像扩展 | `FfmpegFlow` 的输入流硬编码为 `[0:a]`，本就是音频抽象 |
-| jxl 解码 | **`@jsquash/jxl` WASM** | sharp/libvips 0.35.5 未编入 libjxl，`format.jxl` 全能力为 false |
+| jxl 解码 | **`djxl` 命令行** | sharp/libvips 0.35.5 未编入 libjxl，`format.jxl` 全能力为 false；官方 CLI 解码快 5 倍且不阻塞事件循环 |
 | 转换工具归属 | `MediaCache.transcode2{webp,png}` | **无条件转换**，不做任何格式推断 |
 | 是否转换的判断 | **各平台适配器自行判断** | 各平台白名单不同，判断属于平台私事 |
 | 判断依据 | **文件扩展名** | 与 `ensureCache` 用 `path.parse().name` 生成缓存名的既有风格一致 |
@@ -59,9 +59,10 @@ PNG 缩体积的唯一有效手段是 **调色板量化**（`palette: true`）�
 
 ## 实施内容
 
-### 新增依赖
-- `sharp@^0.35.5`
-- `@jsquash/jxl@^1.3.0`
+### 依赖
+
+- npm：`sharp@^0.35.5`
+- **外部命令：`djxl`**（jxl 解码，经 PATH 查找，非 npm 依赖）
 
 > 安装须在 workspace 根执行 `npm i <pkg> -w "@sosraciel-lamda/commapi-manager"`。
 > 在模块目录内独立安装会因 `@sosraciel-lamda/*` 不在公共 registry 而报 404。
@@ -71,10 +72,8 @@ PNG 缩体积的唯一有效手段是 **调色板量化**（`palette: true`）�
 | 文件 | 改动 |
 |---|---|
 | `src/ChatPlantformInterface.ts` | 新增 `SendImageArg` 与 `CommApiSendTool.sendImage` |
-| `src/Utils.ts` | 新增 `MediaCache.transcode2webp` 与 `transcode2png`，均委派给 `ImageWorkerPool` |
-| `src/Core/ImageWorkerClient.ts` | **新增** worker 线程：fetch patch + jxl WASM 解码 + sharp 编码 |
-| `src/Core/ImageWorkerPool.ts` | **新增** 主线程常驻单例与 Bridge 管理 |
-| `src/Core/index.ts` | **新增** |
+| `src/Utils.ts` | 新增 `MediaCache.transcode2webp` / `transcode2png` 与 `ensureJxlCli`；`runDjxl` 子进程封装 |
+| `src/CommApiManager.ts` | `initInject` 中调用 `ensureJxlCli()` 做启动校验 |
 | `src/Telegram/Telegram.ts` | 压 webp + `sendPhoto` + `fromPath` |
 | `src/Discord/Discord.ts` | 主线程压 webp，桥接至 worker |
 | `src/Discord/WorkerClient.ts` | `AttachmentBuilder` 发送 |
@@ -84,97 +83,62 @@ PNG 缩体积的唯一有效手段是 **调色板量化**（`palette: true`）�
 | `src/OneBot/ActivateSendTool/{QQ,KOOK,QQOfficial}.ts` | `fileImage` 发送 |
 | `src/Utils.ts` (顺带) | `AudioCache` 重命名为 `MediaCache`，混装音频与图像转换 |
 
-### jxl 解码关键点
+### jxl 解码：为什么用 CLI 而非 WASM
 
-`@jsquash/jxl` 加载 wasm 走 `file://` 协议，而 Node 原生 fetch 不支持该协议，
-必须在解码前修补 `globalThis.fetch`，否则会崩溃。
+最初实现走 `@jsquash/jxl` WASM，后被官方 CLI 取代。**WASM 的根本缺陷是同步执行**：
+Emscripten 编译产物一旦开始解码就会跑到结束，`await` 只是「等它跑完」，
+**中途没有任何 yield 点**，整个线程的事件循环被独占。
 
-**修补被隔离在 worker 线程内**，主线程的 `globalThis.fetch` 不被触碰。
+对同一张 1472x1920 的 SD 产出 jxl 实测：
 
-修补时须用 `Blob` 包装文件内容再交给 `Response`，不可直接传 `Buffer`。
-`Buffer<ArrayBufferLike>` 与 Web 标准的 `BodyInit` 存在类型分歧，
-且该分歧**随 `@types/node` 版本变化**：
-
-| 环境 | `@types/node` | 直接传 Buffer |
+| 指标 | `@jsquash/jxl` WASM | `djxl` CLI |
 |---|---|---|
-| `LaMDA-Module` | 22.10.6 | 可通过 |
-| `server` | 24.19.1 | **报错 TS2345** |
+| jxl → png | 2207ms | **409ms** |
+| jxl → webp | 2199ms | **952ms** |
+| 事件循环最大卡顿 | **1384ms** | **28ms** |
+| PNG 产物 | 4384 KB | **3148 KB**（更小） |
+| 像素差异 | — | **0 / 11304960** |
 
-`Blob` 属 Web 标准类型，不受 Node 类型版本影响。亦不可用 `as BodyInit` 断言绕过——项目规范禁止 `as` 收缩。
+`djxl` 为原生 AVX2 静态二进制，进程启动开销仅约 20ms，且子进程是**真正的异步 IO**，
+完全不占用 JS 事件循环——这才是彻底解决卡顿的关键。产物经逐像素比对与旧 WASM 路径**完全一致**。
 
-### 转换 worker 架构
+> `djxl` 仅能输出 PNG/APNG/JPEG/PPM 等，**不支持 webp**。
+> 故 webp 路径为 `djxl → png(经 stdout) → sharp → webp`，省去临时文件。
 
-图像转换**不在主线程执行**，而是委派给常驻的 worker 线程。
+### 转换架构（已移除 worker）
+
+图像转换现全部在**主线程**完成，不再有 worker 线程与 Bridge：
 
 ```
 MediaCache.transcode2{webp,png}(input)
-        │  产物直接落盘, 不经内存传输
-        ▼
-ImageWorkerPool (主线程, 单例)  ──Bridge──▶  ImageWorkerClient (worker 线程)
-   src/Core/ImageWorkerPool.ts                src/Core/ImageWorkerClient.ts
-                                               ├─ patch globalThis.fetch (仅线程内)
-                                               ├─ @jsquash/jxl WASM 解码 (仅 jxl 输入)
-                                               └─ sharp 编码为 webp / png
+        │
+        ├─ .jxl  → spawn djxl  ──────────▶ png 直接落盘
+        │                                 └▶ 或经 stdout 取 png 缓冲 → sharp
+        └─ 其余  → sharp 编码为 png / webp
 ```
 
-`loadImage` 负责解码：非 jxl 交给 sharp 直接读取，jxl 先经 WASM 解码为原始像素再交给 sharp。
-两种目标格式（`convertToPng` / `convertToWebp`）共用该解码入口。
+**移除的理由**：原先引入 worker 的两大动因——「隔离 `globalThis.fetch` patch」与
+「不阻塞主线程」——在改用 CLI 后**双双消失**：不再需要 patch fetch，
+子进程也不占用事件循环。残余的 sharp 编码走 libuv 线程池，实测最大卡顿仅数十毫秒。
 
-**采用 worker 的三点理由**：
-1. **隔离全局 patch** —— jxl 解码需改写 `globalThis.fetch`，在主线程做会污染整个进程
-2. **不阻塞主线程** —— sharp 与 wasm 装载耗时且占内存
-3. **适配落盘语义** —— 转换产物本就是磁盘文件，无需经主线程内存往返
+随之删除的部件：`src/Core/`（`ImageWorkerPool` / `ImageWorkerClient`）、
+`patchJxlFetch`、`@jsquash/jxl` 依赖、Bridge 超时调参。
 
-`ImageWorkerPool` 惰性启动、常驻复用；worker 意外退出时自动清空句柄，
-下次调用重新拉起。`ImageWorkerPool.close()` 可主动释放。
+> jxl 解码失败会**直接抛出**（不再像旧 worker 那样吞掉异常返回 `false`），
+> 且缓存文件不生成，下次调用会重试。
 
-**`close()` 的细节**：`worker.terminate()` 会以**非零码**结束——这是 Node 的正常行为，
-但会被 `exit` 监听误报为「异常退出」。故关闭前置 `closing` 标记加以区分。
+### 部署要求：必须安装 djxl
 
-### Bridge 超时必须放宽并禁用重发
+`djxl` **不是 npm 依赖**，仅通过 PATH 查找。启动时 `CommApiManager.initInject`
+会调用 `ensureJxlCli()` 做**同步校验**（`spawnSync djxl --version`），
+**未检测到即抛出异常使初始化失败**，不会拖到首次转换才暴露。
 
-Bridge 的默认 `timeout` 仅 **1000ms**、`retry` 为 **2**。这对秒级的图像转换远远不够，
-会导致 **worker 重复执行转换**并回报重复 resolve，日志表现为：
+安装方式：从 <https://github.com/libjxl/libjxl/releases> 下载对应平台包，
+将其 `bin` 目录加入 PATH。
 
-```
-[WARN]: 桥接收到重复的 response, 已跳过 response:{ "uid": "...", "type": "invoke", ... }
-```
-
-**根因不只是「慢」，而是 `await` 并不会让出事件循环。**
-Emscripten 编译的 WASM 是同步代码，`decodeJxl()` 一旦开始就会跑到结束，
-`await` 只是等它跑完，中途没有任何 yield 点。实测：
-
-| 操作 | 耗时 | 事件循环心跳 | 最大卡顿 |
-|---|---|---|---|
-| 基线（纯异步 sleep 1000ms） | 1010ms | 32 次 | 32ms |
-| sharp 读 png → 编码 | 385ms | 10 次 | 58ms |
-| **jxl WASM 解码** | **1581ms** | **0 次** | — |
-| jxl 解码 + sharp 编码 | 2140ms | 24 次 | **1424ms** |
-
-**jxl 解码期间心跳为 0 —— 事件循环被 100% 独占。** 此时 worker 连
-`on('message')` 回调都执行不到，后到的请求堆积在消息队列中无法回应，
-主线程等满 1 秒便按 `retry` 重发，于是同一 uid 被投递多次。
-
-**实测复现与修复对照**（3 个并发 jxl 转换，错峰 400ms）：
-
-| 配置 | 发送次数分布 | 被重发 | 重复告警 |
-|---|---|---|---|
-| 默认（`timeout:1000`, `retry:2`） | `[1, 2, 2]` | 2 | **2** ← 复现 |
-| `timeout: 600_000`, `retry: 0` | `[1, 1, 1]` | **0** | **0** |
-
-当前配置为**单段模式**（不启用 `needAccept`），直接等待最终 `resolve`：
-
-```ts
-Bridge.create<ImageWorkerInterface>({
-    timeout: 600_000,   // 放宽以覆盖转换本体
-    retry  : 0,         // 转换有副作用, 禁止重发
-    client:{}, send, init,
-});
-```
-
-**注意**：这只消除了重发，并未解决 WASM 阻塞事件循环本身。
-多个转换实际是**串行**执行的（实测 3 次解码共 4255ms，与串行相符）。
-如需真正并发，需为每个转换启用独立 worker —— 当前按需求保留常驻单例。
+> **注意 PATH 的作用域**：目录若只加在**用户级** PATH，以 Windows 服务方式运行
+> （不同账户）时**不生效**，需加入机器级 PATH；且**已在运行的进程不会继承**新变量，
+> 需重启服务。
 
 > **教训**：验证类型正确性时不能只在本模块的 tsconfig 下跑 `tsc`。
 > 本模块 `@types/node` 为 22，而消费方 `server` 为 24，类型定义存在差异。
@@ -190,15 +154,23 @@ Bridge.create<ImageWorkerInterface>({
 
 ## 验证
 
-- `tsc --noEmit` 零错误（模块自身 `@types/node` 22 与 test-server 的 24 两套环境均通过）
-- `npm run compile` 编译通过
-- 端到端实测（使用编译产物 `dist/`，经 worker 线程转换）：
-  - **jxl 解码**：400x300 真实 jxl（由 `@jsquash/jxl` encoder 生成）→ webp / png，
-    首像素 RGB 与源完全一致（`60,60,200`）
-  - **webp 压缩**：1000x700 照片类 png 284.9 KB → webp 108.6 KB（**38.1%**）
-  - **png 兜底**：同图转 png 为无损编码，体积基本持平（不启用调色板量化）
-  - **主线程 `globalThis.fetch` 未被改动** —— worker 隔离生效
-  - 缓存二次命中正常
+- `tsc --noEmit` 零错误（模块自身 `@types/node` 22 与 server 的 24 两套环境均通过）
+- `npm run compile` 编译通过；`dist/` 中不再有 `Core/` 产物
+- 源码残留检查：`ImageWorker` / `jsquash` / `patchJxlFetch` 均已清零
+- 端到端实测（使用编译产物 `dist/`，1472x1920 真实 SD 产出 jxl，11 项全通过）：
+  - **jxl → png**：产物 3148 KB，与 `djxl` 直接输出**逐像素一致（差异 0）**
+  - **与旧 WASM 产物逐像素一致（差异 0）** —— 迁移零质量损失
+  - **jxl → webp**：产物 194 KB
+  - **缓存命中**：二次调用 1ms 返回同一路径
+  - **非 jxl 路径**：`png → png`、`png → webp` 均正常
+  - **并发 4 个 jxl**：总耗时约 900ms；事件循环最大卡顿中位 **20ms**、最差 **93ms**
+    （旧 WASM 方案 **1384ms**）
+  - **PATH 缺失时**：`ensureJxlCli()` 抛出异常并打印下载地址
+
+> 卡顿测量说明：单个 djxl 的卡顿稳定在 **16ms**，即 Windows 定时器精度（约 15.6ms）的
+> 测量底噪，并非真实阻塞。偶发的 ~90ms 出现在 4 个并发时，属 Node 内部
+> （GC / 子进程退出事件）开销——纯 `spawn --version` ×4 仅 12ms，
+> 说明进程创建本身极轻。
 
 ## 范围说明
 
@@ -208,6 +180,9 @@ Bridge.create<ImageWorkerInterface>({
 
 `server/`（小规模生产环境）尚未同步，其 `AdminServerHandler` 同样需补 `sendImage`。
 
+> **部署必读**：升级到本版本后，目标机器必须先安装 `djxl` 并加入 PATH，
+> 否则 `CommApiManager` 初始化会直接失败（这是刻意的快速失败设计）。
+
 ## 已知事项
 
 `MediaCache.ensureCache` 的缓存键为「源文件基名 + 目标扩展名」，不含源扩展名。
@@ -216,4 +191,4 @@ Bridge.create<ImageWorkerInterface>({
 
 ---
 
-*创建于 2026-10-12*
+*创建于 2026-10-12　最后更新: 2026-11-08（jxl 解码由 WASM 改为 djxl 命令行）*
